@@ -709,9 +709,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         from veillock.e2e import (
             KIND_VIDEO,
             EncodedChannel,
+            EncodedReceiver,
             decode_picture,
             encode_picture,
-            open_encoded,
             recv_blobs,
             send_blobs,
         )
@@ -773,8 +773,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             from veillock.record import seal_recording
 
             opened = []
+            receiver = EncodedReceiver(key)
             for blob in blobs:
-                payload, _kind = open_encoded(blob, key)
+                payload, _kind = receiver.open(blob)
                 opened.append(decode_picture(payload))
             if not opened:
                 sys.stderr.write("error: link received no frames\n")

@@ -10,17 +10,21 @@ import numpy as np
 import pytest
 
 from veillock.callkeys import agree_e2e, agree_x25519, generate_x25519
-from veillock.crypto import DecryptError
+from veillock.crypto import DecryptError, derive_frame_key, derive_nonce, rotate_session_key
 from veillock.e2e import (
     KIND_AUDIO,
     KIND_VIDEO,
+    MAX_EPOCH_SKIP,
     EncodedChannel,
+    EncodedReceiver,
     decode_pcm,
     decode_picture,
     encode_pcm,
     encode_picture,
     exchange_over_relay,
+    header_mac,
     open_encoded,
+    pack_header,
     seal_encoded,
     tcp_relay,
 )
@@ -121,7 +125,96 @@ def test_browser_crypto_matches_python_and_refuses_a_wrong_key() -> None:
     assert bytes.fromhex(sealed.stdout) == blob
     denied = _node("open", blob.hex(), bytes([9] * 32).hex())
     assert denied.returncode == 1
-    assert "AES-GCM" in denied.stderr
+    assert "authentication failed" in denied.stderr
+
+
+def _frame(root: bytes, epoch: int, *, mac: bytes | None = None, index: int = 0) -> bytes:
+    header = pack_header(KIND_VIDEO, epoch, index)
+    tag = header_mac(root, header) if mac is None else mac
+    return header + tag + b"\x00" * 16
+
+
+def test_sec046_bad_epoch_is_rejected_before_the_ratchet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A claimed epoch must not run the ratchet before the frame is authenticated."""
+    calls = {"n": 0}
+    real = rotate_session_key
+
+    def counting(key: bytes, epoch_index: int) -> bytes:
+        calls["n"] += 1
+        return real(key, epoch_index)
+
+    monkeypatch.setattr("veillock.e2e.rotate_session_key", counting)
+    root = bytes(range(32))
+
+    good = seal_encoded(b"ok", root, index=0, epoch=0, kind=KIND_VIDEO)
+    calls["n"] = 0
+    assert open_encoded(good, root)[0] == b"ok"
+    assert calls["n"] == 0
+
+    calls["n"] = 0
+    with pytest.raises(DecryptError, match="epoch skip exceeds the receiver budget"):
+        open_encoded(_frame(root, 10_000), root)
+    assert calls["n"] == 0
+
+    calls["n"] = 0
+    with pytest.raises(DecryptError, match="encoded frame authentication failed"):
+        open_encoded(_frame(root, 1, mac=b"\x00" * 16), root)
+    assert calls["n"] == 0
+
+    sealed_next = seal_encoded(b"next", root, index=3, epoch=1, kind=KIND_VIDEO)
+    calls["n"] = 0
+    opened = open_encoded(sealed_next, root)
+    assert opened[0] == b"next"
+    assert calls["n"] == 1
+
+    channel_id = bytes(range(16))
+    receiver = EncodedReceiver(root)
+    for epoch in range(MAX_EPOCH_SKIP + 1):
+        blob = seal_encoded(b"x", root, index=epoch, epoch=epoch, kind=KIND_VIDEO, channel_id=channel_id)
+        assert receiver.open(blob)[0] == b"x"
+    far = seal_encoded(
+        b"y",
+        root,
+        index=MAX_EPOCH_SKIP + 1,
+        epoch=MAX_EPOCH_SKIP + 1,
+        kind=KIND_VIDEO,
+        channel_id=channel_id,
+    )
+    calls["n"] = 0
+    with pytest.raises(DecryptError, match="epoch skip exceeds the receiver budget"):
+        open_encoded(far, root)
+    assert calls["n"] == 0
+    assert receiver.open(far)[0] == b"y"
+
+
+def test_sec047_each_channel_has_its_own_root_and_replay_is_rejected() -> None:
+    """Parallel channels and a later channel must not reuse a key with the same nonce."""
+    shared = bytes(range(32))
+    first = EncodedChannel(shared, rotation_interval=60)
+    second = EncodedChannel(shared, rotation_interval=60)
+    assert first.channel_id != second.channel_id
+    assert first.root != second.root
+    assert first.root != shared
+    nonce = derive_nonce(0)
+    pair_a = (derive_frame_key(first.root, 0), nonce)
+    pair_b = (derive_frame_key(second.root, 0), nonce)
+    assert pair_a != pair_b
+
+    blob_a = first.seal(b"same", KIND_VIDEO)
+    blob_b = second.seal(b"same", KIND_VIDEO)
+    assert blob_a != blob_b
+    restarted = EncodedChannel(shared, rotation_interval=60)
+    pair_c = (derive_frame_key(restarted.root, 0), nonce)
+    assert pair_c not in (pair_a, pair_b)
+    assert restarted.seal(b"same", KIND_VIDEO) not in (blob_a, blob_b)
+
+    receiver = EncodedReceiver(shared)
+    assert receiver.open(blob_a)[0] == b"same"
+    with pytest.raises(DecryptError, match="encoded frame index replay"):
+        receiver.open(blob_a)
+    assert receiver.open(blob_b)[0] == b"same"
+    with pytest.raises(ValueError, match="channel root already issued"):
+        EncodedChannel(shared, rotation_interval=60, channel_id=first.channel_id)
 
 
 def test_extension_picks_veillock_only_after_the_veil_is_lifted(tmp_path: Path) -> None:

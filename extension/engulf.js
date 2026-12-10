@@ -7,7 +7,13 @@
  */
 import { KIND_VIDEO, attachEncodedStreams, openEncoded, pickDevice, sealEncoded } from "./e2e.js";
 
-const state = { lifted: false, key: null, index: 0 };
+function freshChannelId() {
+  const id = new Uint8Array(16);
+  crypto.getRandomValues(id);
+  return id;
+}
+
+const state = { lifted: false, key: null, index: 0, channelId: freshChannelId() };
 
 function veilStream() {
   const canvas = document.createElement("canvas");
@@ -68,7 +74,7 @@ function hexToBytes(hex) {
 
 async function sealFrame(data) {
   if (!state.key) return data;
-  const sealed = await sealEncoded(data, state.key, state.index, 0, KIND_VIDEO);
+  const sealed = await sealEncoded(data, state.key, state.index, 0, KIND_VIDEO, state.channelId);
   state.index += 1;
   return sealed;
 }
